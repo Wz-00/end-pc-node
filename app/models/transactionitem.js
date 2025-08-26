@@ -12,7 +12,7 @@ module.exports = (sequelize, DataTypes) => {
     static associate(models) {
       // define association here
       TransactionItem.belongsTo(models.Transaction, {
-        foreignkey: 'trans_id',
+        foreignKey: 'trans_id',
         as: 'transaction'
       });
       TransactionItem.belongsTo(models.Product, {
@@ -31,7 +31,7 @@ module.exports = (sequelize, DataTypes) => {
       type: DataTypes.INTEGER.UNSIGNED,
       allowNull: false,
       references: {
-        model: 'Transactions',
+        model: 'transactions',
         key: 'trans_id'
       },
       onDelete: 'CASCADE'

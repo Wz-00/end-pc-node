@@ -15,6 +15,8 @@ class TransactionController {
   /**
    * Membuat transaksi baru + generate Snap Midtrans
    */
+  // TransactionController.createTransaction (updated)
+  // TransactionController.createTransaction (fixed)
   static async createTransaction(req, res) {
     const t = await sequelize.transaction();
     try {
@@ -23,11 +25,13 @@ class TransactionController {
 
       const authHeader = req.headers['authorization'];
       const cookiesHeader = req.headers['cookie'];
+
       if (authHeader) {
         try {
           const token = authHeader.split(' ')[1];
           const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
+          // Preferensi: jika token membawa email -> resolve user via CI4
           if (decoded?.email) {
             const { data: userResponse } = await axios.post(
               `${process.env.CI4_API_URL}/cart/auth/resolve-user`,
@@ -35,17 +39,35 @@ class TransactionController {
               { headers: { 'x-node-secret': process.env.NODE_SECRET } }
             );
             userId = userResponse?.user_id || null;
+          } else if (decoded?.user_id) {
+            // Jika token langsung berisi user_id, pakai itu
+            userId = decoded.user_id;
           }
         } catch (err) {
+          // Token invalid/expired -> stop
+          await t.rollback();
           return res.status(401).json({ status: 'error', message: 'Token tidak valid' });
         }
+
+        // IMPORTANT: jika authHeader ada tetapi kita gagal dapatkan userId,
+        // coba fallback ambil guest_identifier dari cookie/header
+        if (!userId) {
+          if (req.cookies?.guest_identifier) {
+            guestIdentifier = req.cookies.guest_identifier;
+          } else if (cookiesHeader) {
+            const match = cookiesHeader.match(/guest_identifier=([^;]+)/);
+            if (match) guestIdentifier = match[1];
+          }
+        }
       } else {
+        // Tidak ada Authorization -> ambil guest_identifier dari cookie/header
         if (req.cookies?.guest_identifier) {
           guestIdentifier = req.cookies.guest_identifier;
         } else if (cookiesHeader) {
           const match = cookiesHeader.match(/guest_identifier=([^;]+)/);
           if (match) guestIdentifier = match[1];
         } else {
+          await t.rollback();
           return res.status(400).json({
             status: 'error',
             message: 'guest_identifier / authorization tidak ditemukan'
@@ -53,29 +75,36 @@ class TransactionController {
         }
       }
 
-      // Ambil data cart
+      // Ambil data cart dari CI4
       const { cart_id } = req.body;
       if (!cart_id || !Array.isArray(cart_id) || cart_id.length === 0) {
+        await t.rollback();
         return res.status(400).json({ status: 'error', message: 'Cart ID wajib array' });
       }
+
+      // Forward headers untuk CI4 (kirim Authorization hanya jika ada)
+      const forwardHeadersForCart = { 'x-node-secret': process.env.NODE_SECRET };
+      if (authHeader) forwardHeadersForCart['Authorization'] = authHeader;
 
       const { data: cartResponse } = await axios.post(
         `${process.env.CI4_API_URL}/cart/get-items`,
         { cart_id, user_id: userId, guest_identifier: guestIdentifier },
-        { headers: { 'x-node-secret': process.env.NODE_SECRET, 'Authorization': req.headers['authorization'] } }
+        { headers: forwardHeadersForCart }
       );
 
       const cartItems = cartResponse?.data;
       if (!cartItems || cartItems.length === 0) {
+        await t.rollback();
         return res.status(404).json({ status: 'error', message: 'Cart tidak ditemukan' });
       }
 
-      // Buat transaksi ID dengan format custom (sinkron dengan order_id Midtrans)
+      // Buat transaksi ID & kalkulasi total
       const idTransaction = generateTransactionId();
       const totalPrice = cartItems.reduce((sum, item) => sum + (Number(item.quantity) * Number(item.price)), 0);
 
+      // Simpan transaksi
       const transaction = await Transaction.create({
-        id_transaction: idTransaction, // ini juga akan dipakai jadi order_id Midtrans
+        id_transaction: idTransaction,
         user_id: userId,
         guest_identifier: guestIdentifier,
         total_price: totalPrice,
@@ -92,18 +121,77 @@ class TransactionController {
       }));
       await TransactionItem.bulkCreate(transactionItems, { transaction: t });
 
-      // Clear cart
-      await axios.post(`${process.env.CI4_API_URL}/cart/clear`, {
-        cart_id,
-        user_id: userId,
-        guest_identifier: guestIdentifier
-      }, { headers: { 'x-node-secret': process.env.NODE_SECRET, 'Authorization': req.headers['authorization'] } });
+      // --- Ambil userDetail dari CI4 (GET endpoint) ---
+      let userDetail = null;
+      try {
+        let userDetailResp;
+        const forwardHeaders = { 'x-node-secret': process.env.NODE_SECRET };
+        if (authHeader) forwardHeaders['Authorization'] = authHeader;
+        
+        console.log('DEBUG NODEJS: ambil user detail', { userId, guestIdentifier });
 
-      // ==== Midtrans Snap ====
-      let snap = new midtransClient.Snap({
-        isProduction: process.env.MIDTRANS_ENV === 'production',
-        serverKey: process.env.MIDTRANS_SERVER_KEY
-      });
+        if (userId) {
+          console.log(`DEBUG NODEJS: GET ${process.env.CI4_API_URL}/cart/user-detail/${userId}`);
+          userDetailResp = await axios.get(
+            `${process.env.CI4_API_URL}/cart/user-detail/${userId}`,
+            { headers: forwardHeaders }
+          );
+        } else {
+          // pastikan guestIdentifier tidak null
+          if (!guestIdentifier) {
+            await t.rollback();
+            return res.status(400).json({
+              status: 'error',
+              message: 'guest_identifier tidak ditemukan'
+            });
+          }
+          console.log(`DEBUG NODEJS: GET ${process.env.CI4_API_URL}/cart/guest-detail/${guestIdentifier}`);
+          userDetailResp = await axios.get(
+            `${process.env.CI4_API_URL}/cart/guest-detail/${encodeURIComponent(guestIdentifier)}`,
+            { headers: forwardHeaders }
+          );
+        }
+        console.log('DEBUG NODEJS: response userDetailResp', userDetailResp?.data);
+        userDetail = userDetailResp?.data?.data ?? userDetailResp?.data ?? null;
+      } catch (err) {
+        console.error('DEBUG NODEJS: error axios userDetail', err.response?.status, err.response?.data);
+        if (err.response && err.response.status === 404) {
+          await t.rollback();
+          return res.status(400).json({
+            status: 'error',
+            message: 'Tidak dapat melanjutkan transaksi, anda perlu menambahkan detail informasi alamat anda'
+          });
+        }
+        console.error('Error fetching userDetail from CI4:', err.response?.data || err.message || err);
+        await t.rollback();
+        return res.status(500).json({ status: 'error', message: 'Gagal mengambil data user detail' });
+      }
+
+      if (!userDetail) {
+        await t.rollback();
+        return res.status(400).json({
+          status: 'error',
+          message: 'Tidak dapat melanjutkan transaksi, anda perlu menambahkan detail informasi alamat anda'
+        });
+      }
+
+      // mapCountryToISO3 + build snapPayload (sama seperti versi Anda sebelumnya)
+      const mapCountryToISO3 = (country) => {
+        if (!country) return '';
+        const map = {
+          'Indonesia': 'IDN',
+          'Malaysia': 'MYS',
+          'Singapore': 'SGP',
+          'Thailand': 'THA',
+          'Vietnam': 'VNM',
+          'Philippines': 'PHL',
+          'Brunei': 'BRN',
+          'Cambodia': 'KHM',
+          'Laos': 'LAO',
+          'Myanmar': 'MMR'
+        };
+        return map[country] || '';
+      };
 
       const snapPayload = {
         transaction_details: {
@@ -111,10 +199,35 @@ class TransactionController {
           gross_amount: totalPrice
         },
         customer_details: {
-          user_id: userId,
-          guest_identifier: guestIdentifier
+          first_name: userDetail?.name || 'Guest',
+          email: userDetail?.email || 'guest@example.com',
+          phone: userDetail?.phone || '',
+          billing_address: {
+            first_name: userDetail?.name || 'Guest',
+            email: userDetail?.email || 'guest@example.com',
+            phone: userDetail?.phone || '',
+            address: userDetail?.address || '',
+            city: userDetail?.city || '',
+            postal_code: userDetail?.postal_code || '',
+            country_code: mapCountryToISO3(userDetail?.country)
+          },
+          shipping_address: {
+            first_name: userDetail?.name || 'Guest',
+            email: userDetail?.email || 'guest@example.com',
+            phone: userDetail?.phone || '',
+            address: userDetail?.address || '',
+            city: userDetail?.city || '',
+            postal_code: userDetail?.postal_code || '',
+            country_code: mapCountryToISO3(userDetail?.country)
+          }
         }
       };
+
+      // ==== Midtrans Snap ====
+      let snap = new midtransClient.Snap({
+        isProduction: process.env.MIDTRANS_ENV === 'production',
+        serverKey: process.env.MIDTRANS_SERVER_KEY
+      });
 
       const snapResponse = await snap.createTransaction(snapPayload);
 
@@ -123,7 +236,17 @@ class TransactionController {
       transaction.snap_redirect_url = snapResponse.redirect_url;
       await transaction.save({ transaction: t });
 
+      // Commit DB transaction
       await t.commit();
+
+      // Clear cart (setelah commit)
+      const forwardHeadersForClear = { 'x-node-secret': process.env.NODE_SECRET };
+      if (authHeader) forwardHeadersForClear['Authorization'] = authHeader;
+      await axios.post(`${process.env.CI4_API_URL}/cart/clear`, {
+        cart_id,
+        user_id: userId,
+        guest_identifier: guestIdentifier
+      }, { headers: forwardHeadersForClear });
 
       return res.status(201).json({
         status: 'success',
